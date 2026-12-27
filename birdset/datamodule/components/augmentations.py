@@ -956,6 +956,13 @@ class AddBackgroundNoise(BaseWaveformTransform):
 
 
 class PowerToDB(nn.Module):
+    """Convert power spectrograms to dB independently for each recording.
+
+    Accepts (frequency, time), (batch, frequency, time) or
+    (batch, channels, frequency, time). Channels of one recording share
+    the reference and the dynamic range set by ``top_db``.
+    """
+
     def __init__(self, ref=1.0, amin=1e-10, top_db=80.0):
         super(PowerToDB, self).__init__()
         # Initialize parameters
@@ -981,11 +988,19 @@ class PowerToDB(nn.Module):
         else:
             magnitude = S
 
-        # Check if ref is a callable function or a scalar
-        if callable(self.ref):
+        # The leading axis identifies recordings only on batched inputs.
+        sample_dims = tuple(range(1, magnitude.ndim)) if magnitude.ndim > 2 else None
+        if not callable(self.ref):
+            ref_value = magnitude.new_tensor(self.ref).abs()
+        elif sample_dims is None:
             ref_value = self.ref(magnitude)
+        elif self.ref is torch.max:
+            ref_value = magnitude.amax(dim=sample_dims, keepdim=True)
         else:
-            ref_value = torch.abs(torch.tensor(self.ref, dtype=S.dtype))
+            ref_value = torch.stack([self.ref(sample) for sample in magnitude])
+            # Broadcast each reference against its own recording.
+            while ref_value.ndim < magnitude.ndim:
+                ref_value = ref_value.unsqueeze(1)
 
         # Compute the log spectrogram
         log_spec = 10.0 * torch.log10(
@@ -999,6 +1014,7 @@ class PowerToDB(nn.Module):
         if self.top_db is not None:
             if self.top_db < 0:
                 raise ValueError("top_db must be non-negative")
-            log_spec = torch.maximum(log_spec, log_spec.max() - self.top_db)
+            peak = log_spec.amax(dim=sample_dims, keepdim=True)
+            log_spec = torch.maximum(log_spec, peak - self.top_db)
 
         return log_spec
